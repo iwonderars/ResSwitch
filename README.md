@@ -13,6 +13,7 @@
 
 - **Панель по левому клику на значке**: мониторы, избранные режимы, профили, переключатели.
 - **Выбор режима прямо в панели**: разрешение, частота и масштабирование (растянуть / по центру / по умолчанию) для каждого монитора.
+- **Поворот экрана**: кнопки 0°, 90°, 180° и 270° у каждого монитора, всегда на виду.
 - **Избранное**: сохраняйте нужные режимы одной кнопкой.
 - **Профили с горячими клавишами**, например `Ctrl+Alt+1` для 1280×960 растянутого.
 - **Автосмена по играм**: при запуске `valorant.exe` включится нужный профиль, после выхода из игры вернётся прежнее разрешение.
@@ -38,20 +39,31 @@ Windows может показать «Windows защитила ваш компь
 
 ```ini
 [Settings]
-ConfirmSeconds=10      ; сколько секунд ждать подтверждения (0 — не спрашивать)
-GameWatch=true         ; автосмена по играм
+; сколько секунд ждать подтверждения (0 — не спрашивать)
+ConfirmSeconds=10
+; автосмена по играм
+GameWatch=true
 
 [Profile]
 Name=Valorant 1280×960 растянутое
-Display=AUS258D#UID4353  ; ID монитора: меню по правому клику → монитор → «Скопировать ID»
-Mode=1280x960@240        ; частоту можно не указывать — возьмётся максимальная
-Scaling=stretch          ; keep | default | stretch | center
+; ID монитора: меню по правому клику → монитор → «Скопировать ID»
+Display=AUS258D#UID4353
+; частоту можно не указывать — возьмётся максимальная
+Mode=1280x960@240
+; keep | default | stretch | center
+Scaling=stretch
+; поворот: keep | 0 | 90 | 180 | 270
+Rotate=keep
 Hotkey=Ctrl+Alt+1
-Game=valorant.exe        ; несколько игр — через запятую
+; несколько игр — через запятую
+Game=valorant.exe
 
-[Favorites]              ; заполняется из панели кнопкой «Добавить в избранное»
+; заполняется из панели кнопкой «Добавить в избранное»
+[Favorites]
 Fav=AUS258D#UID4353:1920x1080@240:stretch
 ```
+
+Комментарии пишите отдельной строкой, начиная с `;`: после значения они не поддерживаются.
 
 В `Display` можно указать ID монитора, его название (`VG259QM`), `primary` или номер (`1`, `2`). Номер может меняться после перезагрузки, ID — нет.
 
@@ -63,6 +75,7 @@ Fav=AUS258D#UID4353:1920x1080@240:stretch
 ResSwitch.exe --list                                   :: мониторы, их ID и доступные режимы
 ResSwitch.exe --set 1920x1080@144 --display primary    :: сменить режим
 ResSwitch.exe --set 1280x960 --display AUS258D#UID4353 --scaling stretch --test   :: только проверить
+ResSwitch.exe --set 2560x1440 --display 2 --rotate 90  :: повернуть экран
 ```
 
 ## Сборка
@@ -79,4 +92,4 @@ build.bat
 
 ---
 
-**English:** ResSwitch is a tiny Windows tray app for switching screen resolution, refresh rate and scaling (stretched / centered), with hotkeys, favorites, per-game auto-switching and stable monitor IDs. Download `ResSwitch.exe` from [Releases](../../releases/latest) and run it. The interface is in Russian.
+**English:** ResSwitch is a tiny Windows tray app for switching screen resolution, refresh rate, rotation and scaling (stretched / centered), with hotkeys, favorites, per-game auto-switching and stable monitor IDs. Download `ResSwitch.exe` from [Releases](../../releases/latest) and run it. The interface is in Russian.

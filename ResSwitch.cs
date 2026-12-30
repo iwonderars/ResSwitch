@@ -20,6 +20,8 @@ namespace ResSwitch
     static class Native
     {
         public const int ENUM_CURRENT_SETTINGS = -1;
+        public const int DM_POSITION = 0x20;
+        public const int DM_DISPLAYORIENTATION = 0x80;
         public const int DM_BITSPERPEL = 0x40000;
         public const int DM_PELSWIDTH = 0x80000;
         public const int DM_PELSHEIGHT = 0x100000;
@@ -174,6 +176,7 @@ namespace ResSwitch
         public string Display;
         public int W, H, Hz;
         public int Scaling = -1;
+        public int Rotation = -1; // 0..3 — четверти оборота (как dmDisplayOrientation), -1 — не трогать
         public string Hotkey;
         public List<string> Games = new List<string>();
     }
@@ -345,15 +348,23 @@ namespace ResSwitch
             return Native.EnumDisplaySettings(dev, Native.ENUM_CURRENT_SETTINGS, ref dm);
         }
 
-        // hz <= 0 — максимальная частота для этого разрешения; scaling < 0 — не трогать масштабирование.
-        public static int Change(string dev, int w, int h, int hz, int scaling, bool persist, bool testOnly)
+        // hz <= 0 — максимальная частота для этого разрешения; scaling, rotation < 0 — не трогать масштабирование и поворот.
+        public static int Change(string dev, int w, int h, int hz, int scaling, int rotation, bool persist, bool testOnly)
         {
-            var cands = Modes(dev).Where(m => m.W == w && m.H == h).ToList();
+            // Windows отдаёт режимы только для текущей ориентации: у повёрнутого монитора 1920x1080 числится как 1080x1920
+            var all = Modes(dev);
+            var cands = all.Where(m => m.W == w && m.H == h).ToList();
+            if (cands.Count == 0)
+            {
+                Swap(ref w, ref h);
+                cands = all.Where(m => m.W == w && m.H == h).ToList();
+            }
             if (cands.Count == 0) return Native.DISP_CHANGE_BADMODE;
             int useHz = hz <= 0 ? cands.Max(m => m.Hz) : cands.OrderBy(m => Math.Abs(m.Hz - hz)).First().Hz;
 
             Native.DEVMODE dm;
             if (!Current(dev, out dm)) return -1;
+            if (rotation >= 0 && ((rotation ^ dm.dmDisplayOrientation) & 1) != 0) Swap(ref w, ref h);
             dm.dmPelsWidth = w;
             dm.dmPelsHeight = h;
             dm.dmDisplayFrequency = useHz;
@@ -364,15 +375,67 @@ namespace ResSwitch
                 dm.dmDisplayFixedOutput = scaling;
                 dm.dmFields |= Native.DM_DISPLAYFIXEDOUTPUT;
             }
+            if (rotation >= 0)
+            {
+                dm.dmDisplayOrientation = rotation;
+                dm.dmFields |= Native.DM_DISPLAYORIENTATION;
+            }
             int r = Native.ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, Native.CDS_TEST, IntPtr.Zero);
             if (r != 0 || testOnly) return r;
             return Native.ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, persist ? Native.CDS_UPDATEREGISTRY : 0, IntPtr.Zero);
         }
 
+        static void Swap(ref int a, ref int b) { int t = a; a = b; b = t; }
+
+        // Включён ли сейчас режим профиля. Если поворот в профиле не задан, 1920x1080 и 1080x1920 — одно и то же.
+        public static bool Matches(Profile p, Native.DEVMODE cur)
+        {
+            bool same = cur.dmPelsWidth == p.W && cur.dmPelsHeight == p.H;
+            bool turned = cur.dmPelsWidth == p.H && cur.dmPelsHeight == p.W;
+            return (same || turned) && (p.Hz <= 0 || cur.dmDisplayFrequency == p.Hz) && (p.Rotation < 0 || cur.dmDisplayOrientation == p.Rotation);
+        }
+
         public static int Restore(string dev, Native.DEVMODE dm, bool persist)
         {
-            dm.dmFields = Native.DM_PELSWIDTH | Native.DM_PELSHEIGHT | Native.DM_DISPLAYFREQUENCY | Native.DM_BITSPERPEL | Native.DM_DISPLAYFIXEDOUTPUT;
+            dm.dmFields = Native.DM_PELSWIDTH | Native.DM_PELSHEIGHT | Native.DM_DISPLAYFREQUENCY | Native.DM_BITSPERPEL | Native.DM_DISPLAYFIXEDOUTPUT
+                | Native.DM_DISPLAYORIENTATION;
+            // Поворот меняет ширину экрана, и Windows сдвигает его на столе — возвращаем и место. Основной всегда в (0,0), его не двигаем.
+            Native.DEVMODE cur;
+            if (Current(dev, out cur) && !AtOrigin(cur) && !AtOrigin(dm)) dm.dmFields |= Native.DM_POSITION;
             return Native.ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, persist ? Native.CDS_UPDATEREGISTRY : 0, IntPtr.Zero);
+        }
+
+        static bool AtOrigin(Native.DEVMODE dm) { return dm.dmPositionX == 0 && dm.dmPositionY == 0; }
+
+        // Режим и положение всех мониторов — чтобы потом вернуть через RestoreAll.
+        public static Dictionary<string, Native.DEVMODE> Snapshot()
+        {
+            var map = new Dictionary<string, Native.DEVMODE>();
+            foreach (var d in List())
+            {
+                Native.DEVMODE dm;
+                if (Current(d.Device, out dm)) map[d.Device] = dm;
+            }
+            return map;
+        }
+
+        // Вместе с одним монитором Windows двигает и соседние, поэтому возвращаем все, что отличаются;
+        // второй проход — на случай, если первый монитор вернулся, когда его место ещё было занято.
+        public static void RestoreAll(Dictionary<string, Native.DEVMODE> saved, bool persist)
+        {
+            for (int pass = 0; pass < 2; pass++)
+                foreach (var kv in saved)
+                {
+                    Native.DEVMODE cur;
+                    if (Current(kv.Key, out cur) && !Same(cur, kv.Value)) Restore(kv.Key, kv.Value, persist);
+                }
+        }
+
+        static bool Same(Native.DEVMODE a, Native.DEVMODE b)
+        {
+            return a.dmPelsWidth == b.dmPelsWidth && a.dmPelsHeight == b.dmPelsHeight && a.dmDisplayFrequency == b.dmDisplayFrequency
+                && a.dmDisplayOrientation == b.dmDisplayOrientation && a.dmDisplayFixedOutput == b.dmDisplayFixedOutput
+                && a.dmPositionX == b.dmPositionX && a.dmPositionY == b.dmPositionY;
         }
 
         // Область монитора на рабочем столе — по текущему режиму (Screen кэширует старые размеры).
@@ -385,7 +448,8 @@ namespace ResSwitch
 
         public static string Describe(Native.DEVMODE dm)
         {
-            return dm.dmPelsWidth + "×" + dm.dmPelsHeight + " @ " + dm.dmDisplayFrequency + " Гц";
+            return dm.dmPelsWidth + "×" + dm.dmPelsHeight + " @ " + dm.dmDisplayFrequency + " Гц"
+                + (dm.dmDisplayOrientation > 0 && dm.dmDisplayOrientation < 4 ? " · " + RotationKeys[dm.dmDisplayOrientation] + "°" : "");
         }
 
         public static string ErrorText(int code)
@@ -425,8 +489,17 @@ namespace ResSwitch
             }
         }
 
+        // "90" -> 1; keep и всё непонятное -> -1
+        public static int ParseRotation(string s)
+        {
+            return Array.IndexOf(RotationKeys, (s ?? "").Trim().TrimEnd('°'));
+        }
+
+        public static readonly string[] RotationKeys = { "0", "90", "180", "270" };
+        // названия как в параметрах экрана Windows
+        public static readonly string[] RotationNames = { "0° — альбомная", "90° — портретная", "180° — альбомная (перевёрнутая)", "270° — портретная (перевёрнутая)" };
         public static readonly string[] ScalingKeys = { "default", "stretch", "center" };
-        public static readonly string[] ScalingNames ={ "По умолчанию (дисплей/драйвер)", "Растянуть на весь экран", "По центру (без масштабирования)" };
+        public static readonly string[] ScalingNames = { "По умолчанию (дисплей/драйвер)", "Растянуть на весь экран", "По центру (без масштабирования)" };
     }
 
     class Config
@@ -487,6 +560,10 @@ namespace ResSwitch
                             if (!Display.ParseMode(val, out p.W, out p.H, out p.Hz)) cfg.Errors.Add("строка " + lineNo + ": не понял режим '" + val + "'");
                             break;
                         case "scaling": p.Scaling = Display.ParseScaling(val); break;
+                        case "rotate":
+                            p.Rotation = Display.ParseRotation(val);
+                            if (p.Rotation < 0 && !val.Equals("keep", StringComparison.OrdinalIgnoreCase)) cfg.Errors.Add("строка " + lineNo + ": не понял поворот '" + val + "' (0, 90, 180, 270)");
+                            break;
                         case "hotkey": p.Hotkey = val; break;
                         case "game":
                             foreach (var g in val.Split(','))
@@ -511,7 +588,7 @@ namespace ResSwitch
             return cfg;
         }
 
-        // Fav=1:1920x1080@144:stretch — монитор:режим[:масштабирование]
+        // Fav=1:1920x1080@144:stretch:90 — монитор:режим[:масштабирование[:поворот]]
         static Profile ParseFavorite(string val)
         {
             var parts = val.Split(':');
@@ -519,13 +596,15 @@ namespace ResSwitch
             var p = new Profile { Display = parts[0].Trim() };
             if (!Display.ParseMode(parts[1], out p.W, out p.H, out p.Hz) || p.W == 0 || p.H == 0) return null;
             if (parts.Length > 2) p.Scaling = Display.ParseScaling(parts[2]);
+            if (parts.Length > 3) p.Rotation = Display.ParseRotation(parts[3]);
             return p;
         }
 
         static string FormatFavorite(Profile p)
         {
+            var scaling = p.Scaling >= 0 && p.Scaling < Display.ScalingKeys.Length ? Display.ScalingKeys[p.Scaling] : null;
             return p.Display + ":" + p.W + "x" + p.H + (p.Hz > 0 ? "@" + p.Hz : "")
-                + (p.Scaling >= 0 && p.Scaling < Display.ScalingKeys.Length ? ":" + Display.ScalingKeys[p.Scaling] : "");
+                + (p.Rotation >= 0 ? ":" + (scaling ?? "keep") + ":" + Display.RotationKeys[p.Rotation] : scaling != null ? ":" + scaling : "");
         }
 
         // Переписывает только секцию [Favorites] (в конце файла), остальное — как было, с комментариями.
@@ -567,12 +646,13 @@ namespace ResSwitch
             sb.AppendLine(";              primary или номер 1, 2 ... (номер DISPLAYn может меняться после перезагрузки). По умолчанию primary");
             sb.AppendLine(";   Mode     — 1920x1080@144  (частоту можно не указывать — возьмётся максимальная)");
             sb.AppendLine(";   Scaling  — keep | default | stretch | center  (по умолчанию keep — не трогать)");
+            sb.AppendLine(";   Rotate   — поворот экрана: keep | 0 | 90 | 180 | 270  (по умолчанию keep — не трогать)");
             sb.AppendLine(";   Hotkey   — например Ctrl+Alt+1, Ctrl+Shift+F5, Win+Alt+Num2");
             sb.AppendLine(";   Game     — exe игры, например cs2.exe (несколько — через запятую).");
             sb.AppendLine(";              При запуске игры профиль включится сам, после выхода вернётся прежнее разрешение.");
             sb.AppendLine(";");
             sb.AppendLine("; [Favorites] — избранные режимы, панель по левому клику дописывает их сама:");
-            sb.AppendLine(";   Fav=1:1920x1080@144:stretch   (монитор:режим[:масштабирование])");
+            sb.AppendLine(";   Fav=1:1920x1080@144:stretch   (монитор:режим[:масштабирование[:поворот]])");
             sb.AppendLine();
             sb.AppendLine("[Settings]");
             sb.AppendLine("ConfirmSeconds=10");
@@ -666,7 +746,7 @@ namespace ResSwitch
         // Segoe Fluent Icons / Segoe MDL2 Assets
         public const string More = "\uE712", Settings = "\uE713", Monitor = "\uE7F4", Game = "\uE7FC",
             Undo = "\uE7A7", Refresh = "\uE72C", Power = "\uE7E8", Check = "\uE73E",
-            ChevronDown = "\uE70D", ChevronUp = "\uE70E", Star = "\uE734", StarFill = "\uE735", Close = "\uE711";
+            ChevronDown = "\uE70D", ChevronUp = "\uE70E", Star = "\uE734", StarFill = "\uE735", Close = "\uE711", Rotate = "\uE7AD";
     }
 
     // Цвета и шрифты в стиле Windows 11: светлая/тёмная тема и акцентный цвет берутся из системы.
@@ -898,6 +978,7 @@ namespace ResSwitch
         bool down;
         int scroll;               // прокрутка, если содержимое выше окна
         protected int ContentHeight;
+        protected bool Covered;   // поверх открыт список — остальное под мышью не подсвечивать
 
         public PaintedForm()
         {
@@ -946,6 +1027,13 @@ namespace ResSwitch
 
         protected void ScrollTop() { scroll = 0; }
 
+        // Прокрутить так, чтобы было видно всё до bottom, но не уводя за край top.
+        protected void Reveal(int top, int bottom)
+        {
+            scroll = Math.Min(top, Math.Max(scroll, bottom - ClientSize.Height));
+            ClampScroll();
+        }
+
         protected void ClampScroll()
         {
             scroll = Math.Max(0, Math.Min(scroll, ContentHeight - ClientSize.Height));
@@ -954,10 +1042,10 @@ namespace ResSwitch
         protected bool Hot(Rectangle r, Action click)
         {
             spots.Add(new Spot { R = r, Click = click });
-            return r.Contains(mouse);
+            return !Covered && r.Contains(mouse);
         }
 
-        protected bool Pressed(Rectangle r) { return down && r.Contains(mouse); }
+        protected bool Pressed(Rectangle r) { return down && !Covered && r.Contains(mouse); }
 
         Spot SpotAt(Point p)
         {
@@ -1068,13 +1156,17 @@ namespace ResSwitch
         public int HiddenAt;
         bool anchorTop, anchorLeft;
         Rectangle area;
-        Point lastAt;
-        string expanded;  // монитор, для которого раскрыт выбор режима
-        bool allRes;
+        string screenName; // монитор, на котором открыта панель
+        string expanded;   // монитор, для которого раскрыт выбор режима
+        string drop;       // открытый список: монитор + "|res" или "|hz"
+        Rectangle dropAt;
+        int dropBottom;
+        List<Chip> dropItems;
+        int dropTop;       // первая видимая строка списка, -1 — прокрутить к текущей
         readonly Dictionary<string, List<Mode>> modes = new Dictionary<string, List<Mode>>();
         static readonly string[] ScalingShort = { "масштаб по умолчанию", "растянуто", "по центру" };
         static readonly string[] ScalingChips = { "По умолчанию", "Растянуть", "По центру" };
-        const int ResLimit = 15;
+        const int DropRows = 8;
 
         class Chip
         {
@@ -1094,21 +1186,23 @@ namespace ResSwitch
         public void HideNow()
         {
             if (!Visible) return;
+            drop = null;
             Hide();
             HiddenAt = Environment.TickCount;
         }
 
-        public void ShowNear(Point at, bool keepScroll = false)
+        public void ShowNear(Point at)
         {
-            if (!keepScroll) ScrollTop();
+            ScrollTop();
+            screenName = Screen.FromPoint(at).DeviceName;
+            Open();
+        }
+
+        void Open()
+        {
             Theme.Refresh();
             BackColor = Theme.Bg;
             modes.Clear();
-            lastAt = at;
-            var scr = Screen.FromPoint(at);
-            area = scr.WorkingArea;
-            anchorTop = area.Top > scr.Bounds.Top;    // панель задач сверху
-            anchorLeft = area.Left > scr.Bounds.Left; // панель задач слева
             Place(Measure());
             Show();
             ResetMouse();
@@ -1118,6 +1212,11 @@ namespace ResSwitch
 
         void Place(int h)
         {
+            // экран ищем по имени, а не по точке: после поворота прежняя точка может оказаться на соседнем мониторе
+            var scr = Screen.AllScreens.FirstOrDefault(x2 => x2.DeviceName == screenName) ?? Screen.PrimaryScreen;
+            area = scr.WorkingArea;
+            anchorTop = area.Top > scr.Bounds.Top;    // панель задач сверху
+            anchorLeft = area.Left > scr.Bounds.Left; // панель задач слева
             int w = S(344), m = S(12);
             int x = anchorLeft ? area.Left + m : area.Right - w - m;
             ContentHeight = h;
@@ -1130,7 +1229,9 @@ namespace ResSwitch
         public void Relayout()
         {
             if (!Visible) return;
+            modes.Clear();
             Place(Measure());
+            if (drop != null) Reveal(dropAt.Y - S(32), dropBottom + S(12));
             Invalidate();
         }
 
@@ -1142,25 +1243,44 @@ namespace ResSwitch
         }
 
         // Режим из панели: панель прячется на время подтверждения и открывается снова уже с новым режимом.
-        void Apply(string dev, int w, int h, int hz, int scaling)
+        void Apply(string dev, int w, int h, int hz, int scaling, int rotation = -1)
         {
             HideNow();
             BeginInvoke((Action)delegate
             {
-                app.ApplyManual(dev, w, h, hz, scaling);
-                ShowNear(lastAt, true);
+                app.ApplyManual(dev, w, h, hz, scaling, rotation);
+                Open();
             });
+        }
+
+        void CloseDrop()
+        {
+            drop = null;
+            Relayout();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
-            if (e.KeyCode == Keys.Escape) HideNow();
+            if (e.KeyCode == Keys.Escape)
+            {
+                if (drop != null) CloseDrop();
+                else HideNow();
+            }
             base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (drop == null) { base.OnMouseWheel(e); return; }
+            dropTop -= Math.Sign(e.Delta) * 3; // границы проверит DropList
+            Invalidate();
         }
 
         protected override int Draw(Graphics g)
         {
             int pad = S(12), w = S(344), x = pad, cw = w - pad * 2, y = pad;
+            Covered = drop != null;
+            dropItems = null;
             if (g != null) g.Clear(Theme.Bg);
 
             Theme.Label(g, "ResSwitch", Theme.Title, new Rectangle(x + S(4), y, cw - S(84), S(32)), Theme.Fg, Theme.LeftText);
@@ -1232,6 +1352,7 @@ namespace ResSwitch
             Button(g, new Rectangle(x, y, bw, S(34)), Glyph.Undo, "Вернуть исходное", delegate { app.RestoreStartup(); Relayout(); });
             Button(g, new Rectangle(x + bw + S(8), y, cw - bw - S(8), S(34)), Glyph.Refresh, "Перечитать", delegate { app.ReloadConfig(); Relayout(); });
             y += S(34) + pad;
+            if (dropItems != null) y = Math.Max(y, DropList(g) + pad);
             return y;
         }
 
@@ -1240,23 +1361,64 @@ namespace ResSwitch
             int ry = y + S(4), rowH = S(40);
             foreach (var kv in mons)
             {
+                if (ry > y + S(4))
+                {
+                    if (g != null) using (var pen = new Pen(Theme.Border)) g.DrawLine(pen, x + S(12), ry, x + cw - S(12), ry);
+                    ry += S(4);
+                }
                 var d = kv.Key;
                 var cur = kv.Value;
                 string dev = d.Device;
                 bool open = dev == expanded;
                 var r = new Rectangle(x + S(4), ry, cw - S(8), rowH);
-                if (Hot(r, delegate { expanded = open ? null : dev; allRes = false; Relayout(); }))
+                if (Hot(r, delegate { expanded = open ? null : dev; Relayout(); }))
                     Theme.Fill(g, r, S(6), Pressed(r) ? Theme.Press(Theme.Surface) : Theme.Hover(Theme.Surface));
                 Theme.Sym(g, Glyph.Monitor, Theme.Icons, new Rectangle(r.X + S(6), r.Y, S(24), r.Height), Theme.Accent);
                 string mode = cur.dmPelsWidth + "×" + cur.dmPelsHeight + "  " + cur.dmDisplayFrequency + " Гц";
                 int modeW = Theme.TextWidth(mode, Theme.BodyBold), modeX = r.Right - S(34) - modeW;
-                Theme.Label(g, d.Title + (d.Primary ? " · основной" : ""), Theme.Body, new Rectangle(r.X + S(40), r.Y, modeX - S(10) - r.X - S(40), r.Height), Theme.Fg2, Theme.LeftText);
+                int nameW = modeX - S(10) - r.X - S(40);
+                string name = d.Title + (d.Primary ? " · основной" : "");
+                if (Theme.TextWidth(name, Theme.Body) > nameW) name = d.Title; // лучше целое название, чем обрезанная пометка
+                Theme.Label(g, name, Theme.Body, new Rectangle(r.X + S(40), r.Y, nameW, r.Height), Theme.Fg2, Theme.LeftText);
                 Theme.Label(g, mode, Theme.BodyBold, new Rectangle(modeX, r.Y, modeW + S(2), r.Height), Theme.Fg, Theme.LeftText);
                 Theme.Sym(g, open ? Glyph.ChevronUp : Glyph.ChevronDown, Theme.IconsSmall, new Rectangle(r.Right - S(30), r.Y, S(24), r.Height), Theme.Fg2);
                 ry += rowH;
+                RotateRow(g, new Rectangle(r.X, ry, r.Width, S(28)), dev, cur);
+                ry += S(36);
                 if (open) ry = Picker(g, x + S(14), ry, cw - S(28), dev, cur);
             }
             return ry + S(4) - y;
+        }
+
+        // Четыре кнопки поворота — всегда на виду, без раскрытия монитора.
+        void RotateRow(Graphics g, Rectangle r, string dev, Native.DEVMODE cur)
+        {
+            Theme.Sym(g, Glyph.Rotate, Theme.Icons, new Rectangle(r.X + S(6), r.Y, S(24), r.Height), Theme.Fg2);
+            int n = Display.RotationKeys.Length, gap = S(6), x = r.X + S(40), bw = (r.Right - S(8) - x - gap * (n - 1)) / n;
+            for (int i = 0; i < n; i++)
+            {
+                int rotation = i;
+                bool selected = cur.dmDisplayOrientation == i;
+                var b = new Rectangle(x + i * (bw + gap), r.Y, bw, r.Height);
+                bool hot = Hot(b, selected ? null : (Action)delegate { Apply(dev, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency, -1, rotation); });
+                var fg = ChipBack(g, b, selected, hot);
+
+                var text = Display.RotationKeys[i] + "°";
+                bool portrait = ((i ^ cur.dmDisplayOrientation) & 1) == 0 ? cur.dmPelsHeight > cur.dmPelsWidth : cur.dmPelsHeight < cur.dmPelsWidth;
+                int iw = portrait ? S(9) : S(14), ih = portrait ? S(14) : S(9), slot = S(14), tw = Theme.TextWidth(text, Theme.Small);
+                int sx = b.X + (b.Width - slot - S(6) - tw) / 2;
+                Theme.Stroke(g, new Rectangle(sx + (slot - iw) / 2, b.Y + (b.Height - ih) / 2, iw, ih), S(2), fg);
+                Theme.Label(g, text, Theme.Small, new Rectangle(sx + slot + S(6), b.Y, tw + S(2), b.Height), fg, Theme.LeftText);
+            }
+        }
+
+        // Фон кнопки-варианта; возвращает цвет текста на нём.
+        Color ChipBack(Graphics g, Rectangle r, bool selected, bool hot)
+        {
+            var fill = selected ? Theme.Accent : Theme.Blend(Theme.Fg, Theme.Surface, Theme.Dark ? 0.06f : 0.05f);
+            if (hot && !selected) fill = Pressed(r) ? Theme.Press(fill) : Theme.Hover(fill);
+            Theme.Fill(g, r, S(5), fill);
+            return selected ? Theme.OnAccent : Theme.Fg;
         }
 
         // Плитки избранного в два столбца; при наведении появляется крестик «убрать».
@@ -1284,6 +1446,7 @@ namespace ResSwitch
                     var dev = Display.Resolve(f.Display);
                     if (dev != null) parts.Add(Display.Title(dev));
                 }
+                if (f.Rotation > 0) parts.Insert(1, Display.RotationKeys[f.Rotation] + "°");
                 if (f.Scaling > 0 && f.Scaling < ScalingShort.Length) parts.Add(ScalingShort[f.Scaling]);
                 int tx = r.X + S(14), tw = r.Width - S(14) - S(30);
                 Theme.Label(g, f.W + "×" + f.H, Theme.BodyBold, new Rectangle(tx, r.Y + S(5), tw, S(22)), enabled ? Theme.Fg : Theme.Fg3, Theme.LeftText);
@@ -1311,33 +1474,24 @@ namespace ResSwitch
                 delegate { app.ToggleFavorite(dev, cur); Relayout(); });
             y += S(36);
 
-            var res = all.GroupBy(m => m.W + "×" + m.H).Select(gr => gr.First()).ToList();
-            bool collapse = !allRes && res.Count > ResLimit + 1;
-            var shown = collapse ? res.Take(ResLimit).ToList() : res;
-            if (collapse && !shown.Any(m => m.W == cw && m.H == ch))
-            {
-                var current = res.FirstOrDefault(m => m.W == cw && m.H == ch);
-                if (current != null) shown[shown.Count - 1] = current;
-            }
-            var chips = new List<Chip>();
-            foreach (var m in shown)
+            int half = (w - S(8)) / 2;
+            var res = new List<Chip>();
+            foreach (var m in all.GroupBy(m => m.W + "×" + m.H).Select(gr => gr.First()))
             {
                 var mode = m;
-                chips.Add(new Chip(m.W + "×" + m.H, m.W == cw && m.H == ch, delegate { Apply(dev, mode.W, mode.H, 0, -1); }));
+                res.Add(new Chip(m.W + "×" + m.H, m.W == cw && m.H == ch, delegate { Apply(dev, mode.W, mode.H, 0, -1); }));
             }
-            if (collapse) chips.Add(new Chip("Все (" + res.Count + ")", false, delegate { allRes = true; Relayout(); }));
-            else if (allRes) chips.Add(new Chip("Свернуть", false, delegate { allRes = false; Relayout(); }));
-            y = Chips(g, "РАЗРЕШЕНИЕ", x, y, w, 4, chips);
+            DropField(g, "РАЗРЕШЕНИЕ", new Rectangle(x, y, half, S(34)), dev + "|res", cw + "×" + ch, res);
 
-            chips = new List<Chip>();
+            var rates = new List<Chip>();
             foreach (var m in all.Where(x2 => x2.W == cw && x2.H == ch))
             {
                 int hz = m.Hz;
-                chips.Add(new Chip(hz + " Гц", hz == chz, delegate { Apply(dev, cw, ch, hz, -1); }));
+                rates.Add(new Chip(hz + " Гц", hz == chz, delegate { Apply(dev, cw, ch, hz, -1); }));
             }
-            y = Chips(g, "ЧАСТОТА", x, y, w, 4, chips);
+            y = DropField(g, "ЧАСТОТА", new Rectangle(x + half + S(8), y, w - half - S(8), S(34)), dev + "|hz", chz + " Гц", rates);
 
-            chips = new List<Chip>();
+            var chips = new List<Chip>();
             for (int i = 0; i < ScalingChips.Length; i++)
             {
                 int scaling = i;
@@ -1345,6 +1499,58 @@ namespace ResSwitch
             }
             y = Chips(g, "МАСШТАБИРОВАНИЕ", x, y, w, 3, chips);
             return y + S(6);
+        }
+
+        // Поле выпадающего списка с подписью; r — само поле без учёта подписи. Сам список рисует DropList поверх всего.
+        int DropField(Graphics g, string caption, Rectangle r, string key, string value, List<Chip> items)
+        {
+            Theme.Label(g, caption, Theme.Caption, new Rectangle(r.X, r.Y, r.Width, S(24)), Theme.Fg2, Theme.LeftText);
+            r.Y += S(26);
+            bool open = drop == key;
+            if (open) { dropAt = r; dropItems = items; }
+
+            bool hot = Hot(r, delegate { drop = key; dropTop = -1; Relayout(); });
+            var fill = Theme.Blend(Theme.Fg, Theme.Surface, Theme.Dark ? 0.06f : 0.02f);
+            if (hot) fill = Pressed(r) ? Theme.Press(fill) : Theme.Hover(fill);
+            Theme.Fill(g, r, S(5), fill);
+            Theme.Stroke(g, r, S(5), open ? Theme.Accent : Theme.Border);
+            Theme.Label(g, value, Theme.Body, new Rectangle(r.X + S(12), r.Y, r.Width - S(44), r.Height), Theme.Fg, Theme.LeftText);
+            Theme.Sym(g, open ? Glyph.ChevronUp : Glyph.ChevronDown, Theme.IconsSmall, new Rectangle(r.Right - S(30), r.Y, S(22), r.Height), Theme.Fg2);
+            return r.Bottom + S(10);
+        }
+
+        // Открытый список: колесо прокручивает его, клик мимо и Esc закрывают.
+        int DropList(Graphics g)
+        {
+            Covered = false;
+            int rowH = S(32), n = Math.Min(DropRows, dropItems.Count), max = dropItems.Count - n;
+            if (dropTop < 0) dropTop = g == null ? dropItems.FindIndex(c => c.Selected) - n / 2 : 0;
+            dropTop = Math.Max(0, Math.Min(dropTop, max));
+
+            var r = new Rectangle(dropAt.X, dropAt.Bottom + S(4), dropAt.Width, n * rowH + S(8));
+            dropBottom = r.Bottom;
+            Hot(new Rectangle(0, 0, S(344), Math.Max(ContentHeight, r.Bottom + S(12))), CloseDrop);
+            Hot(r, null);
+            for (int i = 3; i > 0; i--) // мягкая тень
+                Theme.Fill(g, new Rectangle(r.X - S(i), r.Y, r.Width + S(i) * 2, r.Height + S(i) * 2), S(8 + i), Color.FromArgb(22, 0, 0, 0));
+            Theme.Fill(g, r, S(8), Theme.Menu);
+            Theme.Stroke(g, r, S(8), Theme.Border);
+
+            for (int i = 0; i < n; i++)
+            {
+                var c = dropItems[dropTop + i];
+                var ir = new Rectangle(r.X + S(4), r.Y + S(4) + i * rowH, r.Width - S(max > 0 ? 16 : 8), rowH);
+                bool hot = Hot(ir, c.Click ?? CloseDrop);
+                if (hot || c.Selected) Theme.Fill(g, new Rectangle(ir.X, ir.Y + S(1), ir.Width, ir.Height - S(2)), S(4), Pressed(ir) ? Theme.Press(Theme.Menu) : Theme.Hover(Theme.Menu));
+                if (c.Selected) Theme.Fill(g, new Rectangle(ir.X, ir.Y + (ir.Height - S(16)) / 2, S(3), S(16)), S(1.5f), Theme.Accent);
+                Theme.Label(g, c.Text, Theme.Body, new Rectangle(ir.X + S(10), ir.Y, ir.Width - S(12), ir.Height), Theme.Fg, Theme.LeftText);
+            }
+            if (max > 0)
+            {
+                int track = r.Height - S(12), thumb = Math.Max(S(20), track * n / dropItems.Count);
+                Theme.Fill(g, new Rectangle(r.Right - S(8), r.Y + S(6) + (track - thumb) * dropTop / max, S(3), thumb), S(1.5f), Theme.Fg3);
+            }
+            return r.Bottom;
         }
 
         int Chips(Graphics g, string caption, int x, int y, int w, int cols, List<Chip> chips)
@@ -1356,11 +1562,8 @@ namespace ResSwitch
             {
                 var c = chips[i];
                 var r = new Rectangle(x + (i % cols) * (chipW + gap), y + (i / cols) * (chipH + gap), chipW, chipH);
-                bool hot = Hot(r, c.Click);
-                var fill = c.Selected ? Theme.Accent : Theme.Blend(Theme.Fg, Theme.Surface, Theme.Dark ? 0.06f : 0.05f);
-                if (hot && !c.Selected) fill = Pressed(r) ? Theme.Press(fill) : Theme.Hover(fill);
-                Theme.Fill(g, r, S(5), fill);
-                Theme.Label(g, c.Text, Theme.Small, r, c.Selected ? Theme.OnAccent : Theme.Fg, Theme.CenterText);
+                var fg = ChipBack(g, r, c.Selected, Hot(r, c.Click));
+                Theme.Label(g, c.Text, Theme.Small, r, fg, Theme.CenterText);
             }
             int rows = (chips.Count + cols - 1) / cols;
             return y + rows * (chipH + gap) + S(4);
@@ -1398,6 +1601,7 @@ namespace ResSwitch
             var parts = new List<string> { p.W + "×" + p.H + (p.Hz > 0 ? " @ " + p.Hz + " Гц" : "") };
             var dev = Display.Resolve(p.Display);
             if (dev != null) parts.Add(Display.Title(dev));
+            if (p.Rotation >= 0) parts.Add("поворот " + Display.RotationKeys[p.Rotation] + "°");
             if (p.Scaling >= 0 && p.Scaling < ScalingShort.Length) parts.Add(ScalingShort[p.Scaling]);
             if (p.Games.Count > 0) parts.Add("игра: " + string.Join(", ", p.Games));
             return string.Join(" · ", parts);
@@ -1438,13 +1642,14 @@ namespace ResSwitch
     class ConfirmForm : PaintedForm
     {
         readonly double total;
-        readonly string what;
+        readonly string title, what;
         readonly Stopwatch clock = new Stopwatch();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
-        public ConfirmForm(int seconds, string what, Rectangle screen)
+        public ConfirmForm(int seconds, string title, string what, Rectangle screen)
         {
             total = seconds;
+            this.title = title;
             this.what = what;
             Text = "ResSwitch";
             Theme.Refresh();
@@ -1480,7 +1685,7 @@ namespace ResSwitch
             Theme.Fill(g, ic, S(20), Theme.Blend(Theme.Accent, Theme.Menu, Theme.Dark ? 0.22f : 0.14f));
             Theme.Sym(g, Glyph.Monitor, Theme.Icons, ic, Theme.Accent);
             int tx = ic.Right + S(14);
-            Theme.Label(g, "Оставить это разрешение?", Theme.Title, new Rectangle(tx, pad - S(2), w - tx - pad, S(24)), Theme.Fg, Theme.LeftText);
+            Theme.Label(g, title, Theme.Title, new Rectangle(tx, pad - S(2), w - tx - pad, S(24)), Theme.Fg, Theme.LeftText);
             Theme.Label(g, what, Theme.Body, new Rectangle(tx, pad + S(22), w - tx - pad, S(20)), Theme.Fg2, Theme.LeftText);
 
             double left = Math.Max(0, total - clock.Elapsed.TotalSeconds);
@@ -1507,7 +1712,7 @@ namespace ResSwitch
         readonly Flyout flyout;
         readonly HotkeyWindow hotkeys;
         readonly System.Windows.Forms.Timer gameTimer = new System.Windows.Forms.Timer();
-        readonly Dictionary<string, Native.DEVMODE> startup = new Dictionary<string, Native.DEVMODE>();
+        readonly Dictionary<string, Native.DEVMODE> startup = Display.Snapshot();
         readonly List<int> hotkeyIds = new List<int>();
         Profile activeGame;
         string activeGameDevice;
@@ -1519,12 +1724,6 @@ namespace ResSwitch
 
         public TrayApp()
         {
-            foreach (var d in Display.List())
-            {
-                Native.DEVMODE dm;
-                if (Display.Current(d.Device, out dm)) startup[d.Device] = dm;
-            }
-
             ToolStripManager.Renderer = new ModernRenderer();
             menu = new ContextMenuStrip { Font = Theme.Body, Padding = new Padding(0, Theme.S(4), 0, Theme.S(4)) };
             menu.Items.Add("...");
@@ -1542,6 +1741,7 @@ namespace ResSwitch
             LoadConfig(true);
             UpdateTooltip();
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         }
 
         internal Config Cfg { get { return cfg; } }
@@ -1551,6 +1751,13 @@ namespace ResSwitch
         {
             Theme.Refresh();
             RefreshIcon(true);
+            flyout.Relayout(); // в том числе когда сдвинулась панель задач
+        }
+
+        void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            UpdateTooltip();
+            flyout.Relayout();
         }
 
         void ToggleFlyout()
@@ -1610,7 +1817,7 @@ namespace ResSwitch
         {
             var dev = Display.Resolve(p.Display);
             if (dev == null) { Notify("Монитор не найден: " + p.Display, ToolTipIcon.Error); return; }
-            ApplyManual(dev, p.W, p.H, p.Hz, p.Scaling);
+            ApplyManual(dev, p.W, p.H, p.Hz, p.Scaling, p.Rotation);
         }
 
         // -1 — монитор недоступен, 0 — не активен, 1 — этот режим сейчас включён
@@ -1619,13 +1826,13 @@ namespace ResSwitch
             var dev = Display.Resolve(p.Display);
             Native.DEVMODE cur;
             if (dev == null || !Display.Current(dev, out cur)) return -1;
-            return cur.dmPelsWidth == p.W && cur.dmPelsHeight == p.H && (p.Hz <= 0 || cur.dmDisplayFrequency == p.Hz) ? 1 : 0;
+            return Display.Matches(p, cur) ? 1 : 0;
         }
 
         internal Profile FindFavorite(string dev, Native.DEVMODE cur)
         {
             return cfg.Favorites.FirstOrDefault(f => Display.Resolve(f.Display) == dev && f.W == cur.dmPelsWidth && f.H == cur.dmPelsHeight
-                && (f.Hz <= 0 || f.Hz == cur.dmDisplayFrequency));
+                && Display.Matches(f, cur));
         }
 
         // Добавляет текущий режим монитора в избранное или убирает его оттуда.
@@ -1640,7 +1847,8 @@ namespace ResSwitch
                 {
                     Display = Display.Spec(dev),
                     W = cur.dmPelsWidth, H = cur.dmPelsHeight, Hz = cur.dmDisplayFrequency,
-                    Scaling = scaling >= 0 && scaling < Display.ScalingKeys.Length ? scaling : -1
+                    Scaling = scaling >= 0 && scaling < Display.ScalingKeys.Length ? scaling : -1,
+                    Rotation = cur.dmDisplayOrientation & 3
                 });
             }
             SaveFavorites();
@@ -1658,7 +1866,7 @@ namespace ResSwitch
             catch (Exception ex) { Notify("Не удалось сохранить избранное: " + ex.Message, ToolTipIcon.Error); }
         }
 
-        internal void ApplyManual(string dev, int w, int h, int hz, int scaling)
+        internal void ApplyManual(string dev, int w, int h, int hz, int scaling, int rotation = -1)
         {
             if (busy) return;
             busy = true;
@@ -1666,16 +1874,18 @@ namespace ResSwitch
             {
                 Native.DEVMODE old;
                 if (!Display.Current(dev, out old)) { Notify("Не удалось прочитать режим " + dev, ToolTipIcon.Error); return; }
-                int r = Display.Change(dev, w, h, hz, scaling, true, false);
-                if (r != 0) { Notify(w + "×" + h + ": " + Display.ErrorText(r), ToolTipIcon.Error); return; }
+                var layout = Display.Snapshot();
+                int r = Display.Change(dev, w, h, hz, scaling, rotation, true, false);
+                if (r != 0) { Notify(w + "×" + h + (rotation >= 0 ? ", поворот " + Display.RotationKeys[rotation] + "°" : "") + ": " + Display.ErrorText(r), ToolTipIcon.Error); return; }
 
                 if (cfg.ConfirmSeconds > 0)
                 {
                     Native.DEVMODE now;
                     Display.Current(dev, out now);
-                    using (var f = new ConfirmForm(cfg.ConfirmSeconds, Display.Describe(now), Display.Bounds(dev)))
+                    var title = now.dmDisplayOrientation != old.dmDisplayOrientation ? "Оставить такой поворот?" : "Оставить это разрешение?";
+                    using (var f = new ConfirmForm(cfg.ConfirmSeconds, title, Display.Describe(now), Display.Bounds(dev)))
                     {
-                        if (f.ShowDialog() != DialogResult.OK) Display.Restore(dev, old, true);
+                        if (f.ShowDialog() != DialogResult.OK) Display.RestoreAll(layout, true);
                     }
                 }
             }
@@ -1711,7 +1921,7 @@ namespace ResSwitch
                 var dev = Display.Resolve(p.Display);
                 Native.DEVMODE saved;
                 if (dev == null || !Display.Current(dev, out saved)) continue;
-                int r = Display.Change(dev, p.W, p.H, p.Hz, p.Scaling, false, false);
+                int r = Display.Change(dev, p.W, p.H, p.Hz, p.Scaling, p.Rotation, false, false);
                 activeGame = p; // даже при ошибке — чтобы не долбить драйвер каждые 2 секунды
                 activeGameDevice = dev;
                 gameSaved = saved;
@@ -1731,7 +1941,7 @@ namespace ResSwitch
         internal void RestoreStartup()
         {
             RestoreGame();
-            foreach (var kv in startup) Display.Restore(kv.Key, kv.Value, true);
+            Display.RestoreAll(startup, true);
             UpdateTooltip();
         }
 
@@ -1771,7 +1981,7 @@ namespace ResSwitch
             foreach (var f in cfg.Favorites)
             {
                 var dev = Display.Resolve(f.Display);
-                var item = new ToolStripMenuItem("★ " + f.W + "×" + f.H + (f.Hz > 0 ? " @ " + f.Hz + " Гц" : "") + (dev != null ? " · " + Display.Title(dev) : ""));
+                var item = new ToolStripMenuItem("★ " + f.W + "×" + f.H + (f.Hz > 0 ? " @ " + f.Hz + " Гц" : "") + (f.Rotation > 0 ? " · " + Display.RotationKeys[f.Rotation] + "°" : "") + (dev != null ? " · " + Display.Title(dev) : ""));
                 int state = ProfileState(f);
                 item.Checked = state == 1;
                 item.Enabled = state >= 0;
@@ -1818,6 +2028,16 @@ namespace ResSwitch
                     scale.DropDownItems.Add(si);
                 }
                 head.DropDownItems.Add(scale);
+
+                var turn = new ToolStripMenuItem("Поворот экрана");
+                for (int i = 0; i < Display.RotationNames.Length; i++)
+                {
+                    int rotation = i;
+                    var ti = new ToolStripMenuItem(Display.RotationNames[i]) { Checked = cur.dmDisplayOrientation == i };
+                    ti.Click += (s, e) => ApplyManual(dev, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency, -1, rotation);
+                    turn.DropDownItems.Add(ti);
+                }
+                head.DropDownItems.Add(turn);
                 if (d.Id != null)
                 {
                     var id = d.Id;
@@ -1923,6 +2143,7 @@ namespace ResSwitch
         void Quit()
         {
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             RestoreGame();
             gameTimer.Stop();
             foreach (var id in hotkeyIds) Native.UnregisterHotKey(hotkeys.Handle, id);
@@ -2001,7 +2222,7 @@ namespace ResSwitch
         }
 
         // ResSwitch.exe --list
-        // ResSwitch.exe --set 1920x1080@144 [--display 1] [--scaling stretch] [--test]
+        // ResSwitch.exe --set 1920x1080@144 [--display 1] [--scaling stretch] [--rotate 90] [--test]
         static int Cli(string[] args)
         {
             if (Native.GetStdHandle(-11) == IntPtr.Zero) Native.AttachConsole(-1);
@@ -2027,24 +2248,29 @@ namespace ResSwitch
                 int w, h, hz;
                 if (!Display.ParseMode(args[1], out w, out h, out hz)) { Console.WriteLine("Не понял режим: " + args[1]); return 2; }
                 string display = null;
-                int scaling = -1;
+                int scaling = -1, rotation = -1;
                 bool test = false;
                 for (int i = 2; i < args.Length; i++)
                 {
                     if (args[i] == "--display" && i + 1 < args.Length) display = args[++i];
                     else if (args[i] == "--scaling" && i + 1 < args.Length) scaling = Display.ParseScaling(args[++i]);
+                    else if (args[i] == "--rotate" && i + 1 < args.Length)
+                    {
+                        rotation = Display.ParseRotation(args[++i]);
+                        if (rotation < 0) { Console.WriteLine("Не понял поворот: " + args[i] + " (0, 90, 180, 270)"); return 2; }
+                    }
                     else if (args[i] == "--test") test = true;
                 }
                 var dev = Display.Resolve(display);
                 if (dev == null) { Console.WriteLine("Монитор не найден: " + display); return 1; }
-                int r = Display.Change(dev, w, h, hz, scaling, true, test);
-                Console.WriteLine(dev + " " + args[1] + (test ? " (проверка)" : "") + ": " + Display.ErrorText(r));
+                int r = Display.Change(dev, w, h, hz, scaling, rotation, true, test);
+                Console.WriteLine(dev + " " + args[1] + (rotation >= 0 ? ", поворот " + Display.RotationKeys[rotation] + "°" : "") + (test ? " (проверка)" : "") + ": " + Display.ErrorText(r));
                 return r == 0 ? 0 : 1;
             }
 
             Console.WriteLine("ResSwitch.exe            — запуск в трее");
             Console.WriteLine("ResSwitch.exe --list     — мониторы и доступные режимы");
-            Console.WriteLine("ResSwitch.exe --set 1920x1080@144 [--display 1] [--scaling stretch|center|default] [--test]");
+            Console.WriteLine("ResSwitch.exe --set 1920x1080@144 [--display 1] [--scaling stretch|center|default] [--rotate 0|90|180|270] [--test]");
             return 0;
         }
     }
